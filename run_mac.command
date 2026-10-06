@@ -1,6 +1,8 @@
 #!/bin/bash
 
-cd "$(dirname "$0")"
+# Ensure we switch to the directory where this script is located
+cd "$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )" || exit 1
+
 
 echo "========================================================"
 echo "       VA MEDICAL EVIDENCE PROCESSING PLATFORM"
