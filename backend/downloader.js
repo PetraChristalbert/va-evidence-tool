@@ -3,6 +3,121 @@ const stealth = require('puppeteer-extra-plugin-stealth')();
 chromium.use(stealth);
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+
+const EDGE_STRIP_REGEX = /^[\s\u200B-\u200D\uFEFF]+|[\s\u200B-\u200D\uFEFF]+$/g;
+const WRAPPING_DELIMITERS = [
+    ['"', '"'],
+    ["'", "'"],
+    ['`', '`'],
+    ['\u201C', '\u201D'],
+    ['\u2018', '\u2019'],
+    ['<', '>'],
+    ['(', ')'],
+    ['[', ']']
+];
+
+function countChar(str, ch) {
+    let count = 0;
+    for (let i = 0; i < str.length; i++) {
+        if (str[i] === ch) count++;
+    }
+    return count;
+}
+
+function escapeHtml(str) {
+    return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function normalizeResearchUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') {
+        throw new Error('Invalid research URL: expected a string.');
+    }
+
+    let candidate = rawUrl;
+    let changed = true;
+    while (changed) {
+        changed = false;
+
+        const trimmed = candidate.replace(EDGE_STRIP_REGEX, '');
+        if (trimmed !== candidate) {
+            candidate = trimmed;
+            changed = true;
+        }
+
+        for (const [open, close] of WRAPPING_DELIMITERS) {
+            if (candidate.length >= open.length + close.length && candidate.startsWith(open) && candidate.endsWith(close)) {
+                candidate = candidate.slice(open.length, candidate.length - close.length);
+                changed = true;
+                break;
+            }
+        }
+
+        const strippedPunct = candidate.replace(/[.,;:!?]+$/g, '');
+        if (strippedPunct !== candidate) {
+            candidate = strippedPunct;
+            changed = true;
+        }
+
+        while (candidate.endsWith(')') && countChar(candidate, ')') > countChar(candidate, '(')) {
+            candidate = candidate.slice(0, -1);
+            changed = true;
+        }
+
+        while (candidate.endsWith(']') && countChar(candidate, ']') > countChar(candidate, '[')) {
+            candidate = candidate.slice(0, -1);
+            changed = true;
+        }
+    }
+
+    if (!candidate) {
+        throw new Error('Invalid research URL: URL is empty.');
+    }
+
+    if (/\s/.test(candidate)) {
+        throw new Error(`Invalid research URL: contains whitespace ("${candidate}").`);
+    }
+
+    if (/^\d+$/.test(candidate)) {
+        throw new Error(`Invalid research URL: bare numeric string ("${candidate}") is not a URL.`);
+    }
+
+    if (candidate.startsWith('//')) {
+        candidate = `https:${candidate}`;
+    } else if (
+        !/^[a-z][a-z\d+\-.]*:\/\//i.test(candidate) &&
+        !/^[a-z][a-z\d+\-.]*:(?!\d+(?:[/?#]|$))/i.test(candidate)
+    ) {
+        candidate = `https://${candidate}`;
+    }
+
+    let parsed;
+    try {
+        parsed = new URL(candidate);
+    } catch (err) {
+        throw new Error(`Invalid research URL: failed to parse "${rawUrl}".`);
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Invalid research URL: unsupported protocol "${parsed.protocol}".`);
+    }
+
+    if (
+        !parsed.hostname ||
+        !parsed.hostname.includes('.') ||
+        parsed.hostname.startsWith('.') ||
+        parsed.hostname.endsWith('.')
+    ) {
+        throw new Error(`Invalid research URL: invalid hostname "${parsed.hostname}".`);
+    }
+
+    return parsed;
+}
 
 let activeBrowser = null;
 let activeContext = null;
@@ -40,19 +155,38 @@ async function cleanupBrowser() {
     activePage = null;
 }
 
-async function downloadResearch(url, outputDir, jobId, jobs) {
+async function downloadResearch(rawUrl, outputDir, jobId, jobs) {
+    let parsedUrl;
+    try {
+        parsedUrl = normalizeResearchUrl(rawUrl);
+    } catch (err) {
+        console.error('Invalid research URL:', err.message);
+        if (jobs && jobs[jobId]) {
+            jobs[jobId].stage = 'downloading';
+            jobs[jobId].message = err.message;
+        }
+        return null;
+    }
+
+    const url = parsedUrl.href;
     let finalPdfPath;
-    const slug = url.replace(/[^a-zA-Z0-9]/g, '_').substring(0, 30);
+    const urlHash = crypto.createHash('sha1').update(url).digest('hex').slice(0, 8);
+    const slugBase = `${parsedUrl.hostname}${parsedUrl.pathname}`
+        .replace(/[^a-zA-Z0-9]/g, '_')
+        .replace(/_+/g, '_')
+        .replace(/^_|_$/g, '')
+        .substring(0, 30);
+    const slug = `${slugBase}_${urlHash}`;
     
-    if (url.includes('pubmed.ncbi.nlm.nih.gov') || url.includes('pmc.ncbi.nlm.nih.gov')) {
+    if (parsedUrl.hostname === 'pubmed.ncbi.nlm.nih.gov' || parsedUrl.hostname === 'pmc.ncbi.nlm.nih.gov') {
         let pmid = null;
         let pmcid = null;
         
-        const pmcidMatch = url.match(/PMC(\d+)/i);
+        const pmcidMatch = parsedUrl.pathname.match(/PMC(\d+)/i);
         if (pmcidMatch) {
             pmcid = `PMC${pmcidMatch[1]}`;
         } else {
-            const pmidMatch = url.match(/\/(\d+)\/?$/);
+            const pmidMatch = parsedUrl.pathname.match(/\/(\d+)\/?$/);
             pmid = pmidMatch ? pmidMatch[1] : null;
         }
         
@@ -265,7 +399,7 @@ async function downloadResearch(url, outputDir, jobId, jobs) {
                     <html>
                     <body style="font-family: Arial, sans-serif; padding: 20px; line-height: 1.6; word-wrap: break-word;">
                         <h3>Recovered Text Content</h3>
-                        <p style="font-size: 12px; color: #555;">Source: ${url}</p>
+                        <p style="font-size: 12px; color: #555;">Source: ${escapeHtml(url)}</p>
                         <hr/>
                         <pre style="white-space: pre-wrap; font-family: monospace; font-size: 13px;">${markdown.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>
                     </body>
@@ -291,4 +425,4 @@ async function downloadResearch(url, outputDir, jobId, jobs) {
     }
 }
 
-module.exports = { downloadResearch, cleanupBrowser };
+module.exports = { downloadResearch, cleanupBrowser, normalizeResearchUrl };
