@@ -3,11 +3,15 @@ const cors = require('cors');
 const multer = require('multer');
 const { v4: uuidv4 } = require('uuid');
 const path = require('path');
+const http = require('http');
+const { execFile } = require('child_process');
 const { jobs } = require('./state');
 const { runExtraction, runProcessing } = require('./worker');
 
 const app = express();
-const port = process.env.PORT || 5000;
+const basePort = parseInt(process.env.PORT, 10) || 5000;
+const appRoot = path.resolve(__dirname, '..');
+const MAX_ATTEMPTS = 20;
 
 app.use(cors());
 app.use(express.json());
@@ -158,13 +162,111 @@ app.post('/api/continue/:jobId', (req, res) => {
   }
 });
 
+// 6. Health API
+app.get('/api/health', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ app: 'va-evidence-monolith', pid: process.pid, appRoot });
+});
+
 // Serve React Frontend Statically
 app.use(express.static(path.join(__dirname, '../client/dist')));
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, '../client/dist/index.html'));
 });
 
-app.listen(port, () => {
-  console.log(`🚀 VA Evidence Monolith running on port ${port}`);
-  console.log(`👉 Open http://localhost:${port} in your browser`);
-});
+function probeHealth(port) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+
+    const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        finish(false);
+        return;
+      }
+
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(body);
+          finish(Boolean(data && data.app === 'va-evidence-monolith' && data.appRoot === appRoot));
+        } catch (e) {
+          finish(false);
+        }
+      });
+      res.on('error', () => finish(false));
+    });
+
+    req.setTimeout(500, () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on('error', () => finish(false));
+  });
+}
+
+function openBrowser(url) {
+  return new Promise((resolve) => {
+    if (process.env.OPEN_BROWSER === '1' && process.platform === 'darwin') {
+      execFile('open', [url], () => resolve());
+    } else {
+      resolve();
+    }
+  });
+}
+
+async function findExistingInstance() {
+  const ports = Array.from({ length: MAX_ATTEMPTS }, (_, i) => basePort + i);
+  const results = await Promise.all(ports.map((p) => probeHealth(p)));
+  const matchIndex = results.findIndex(Boolean);
+  return matchIndex !== -1 ? ports[matchIndex] : null;
+}
+
+async function startServer() {
+  if (process.env.OPEN_BROWSER === '1' || process.env.PORT_SCAN === '1') {
+    const existingPort = await findExistingInstance();
+    if (existingPort !== null) {
+      const url = `http://localhost:${existingPort}`;
+      console.log(`Reopened existing instance on ${url} — you can close this window.`);
+      await openBrowser(url);
+      process.exit(0);
+    }
+  }
+
+  const server = http.createServer(app);
+  let currentPort = basePort;
+  let attempts = 1;
+
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE' && attempts < MAX_ATTEMPTS) {
+      currentPort += 1;
+      attempts += 1;
+      server.listen(currentPort, '127.0.0.1');
+      return;
+    }
+    console.error(`Failed to start server on port ${currentPort}:`, err);
+    process.exit(1);
+  });
+
+  server.on('listening', () => {
+    const actualPort = server.address().port;
+    const url = `http://localhost:${actualPort}`;
+    console.log(`🚀 VA Evidence Monolith running on port ${actualPort}`);
+    console.log(`👉 Open ${url} in your browser`);
+    openBrowser(url);
+  });
+
+  server.listen(currentPort, '127.0.0.1');
+}
+
+startServer();

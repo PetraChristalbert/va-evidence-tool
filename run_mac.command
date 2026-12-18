@@ -29,6 +29,24 @@ then
     exit 1
 fi
 
+# Check if an instance for this directory is already running on ports 5001..5020
+if command -v curl &> /dev/null; then
+    APP_ROOT="$(pwd -P)"
+    for p in {5001..5020}; do
+        if health_json="$(curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:$p/api/health" 2>/dev/null)"; then
+            if node -e 'try { const d = JSON.parse(process.argv[1]); process.exit(d && d.app === "va-evidence-monolith" && (d.appRoot === process.argv[2] || d.appRoot === process.argv[3]) ? 0 : 1); } catch (e) { process.exit(1); }' "$health_json" "$APP_ROOT" "$PWD" 2>/dev/null; then
+                if command -v open &> /dev/null; then
+                    open "http://localhost:$p"
+                elif command -v xdg-open &> /dev/null; then
+                    xdg-open "http://localhost:$p" &> /dev/null &
+                fi
+                echo "Reopened existing instance at http://localhost:$p — you can close this window."
+                exit 0
+            fi
+        fi
+    done
+fi
+
 echo "Installing dependencies (this may take a minute the first time)..."
 npm install --silent
 
@@ -37,14 +55,6 @@ echo "Booting up the platform..."
 echo "DO NOT CLOSE THIS TERMINAL while using the app!"
 echo ""
 
-# Try to automatically open the browser
-if command -v open &> /dev/null;
-then 
-    open http://localhost:5001
-elif command -v xdg-open &> /dev/null;
-then 
-    xdg-open http://localhost:5001 &> /dev/null &
-fi
-
 export PORT=5001
-npm start
+export OPEN_BROWSER=1
+exec node backend/app.js
